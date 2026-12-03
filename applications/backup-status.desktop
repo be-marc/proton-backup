@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Backup Status
+Comment=State of the Proton Drive backup
+Exec=xdg-open http://localhost:8765
+Icon=drive-harddisk
+Categories=Utility;
+Keywords=backup;proton;

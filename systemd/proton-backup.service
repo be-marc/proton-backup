@@ -1,0 +1,11 @@
+[Unit]
+Description=One-way backup of local folders to Proton Drive
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/proton-backup
+# A first upload of a few hundred GB runs long; an interrupted run resumes on the
+# next one because identical files are skipped. The limit only catches stalled uploads.
+TimeoutStartSec=20h
+Nice=10
+IOSchedulingClass=idle

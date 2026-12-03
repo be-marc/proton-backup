@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Backup Status</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Backups</h1>
+    <div class="toolbar">
+      <span id="updated" class="muted"></span>
+      <button id="refresh" type="button">Measure sizes now</button>
+    </div>
+  </header>
+  <main>
+    <div id="jobs"></div>
+    <div id="backups"><p class="muted">Loading…</p></div>
+  </main>
+</body>
+</html>

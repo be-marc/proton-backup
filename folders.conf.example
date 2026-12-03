@@ -1,0 +1,11 @@
+# Folders backed up to Proton Drive by ~/.local/bin/proton-backup.
+# Format: <local folder> -> <remote parent folder>
+# The local folder is uploaded into the remote parent, keeping its name, so the
+# first line below ends up as /my-files/Backups/laptop/Pictures in Drive.
+# Remote paths start with /my-files, the root of "My files" in Proton Drive.
+# Missing remote folders are created.
+# "exclude <absolute path>" leaves a file or folder out (no wildcards).
+/home/you/Pictures -> /my-files/Backups/laptop
+/home/you/Documents -> /my-files/Backups/laptop
+
+exclude /home/you/Documents/large-archive.zip

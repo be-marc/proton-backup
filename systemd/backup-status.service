@@ -1,0 +1,10 @@
+[Unit]
+Description=Backup status page on http://localhost:8765
+
+[Service]
+ExecStart=%h/.local/bin/backup-status-server
+Restart=on-failure
+Nice=10
+
+[Install]
+WantedBy=default.target

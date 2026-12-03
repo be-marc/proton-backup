@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Proton Drive backup
+
+[Timer]
+OnCalendar=daily
+# Catch up at the next login when the machine was off at midnight.
+Persistent=true
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target

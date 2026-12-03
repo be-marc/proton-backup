@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# One-way backup of local folders to Proton Drive.
+# Never deletes anything remotely: local deletions are not propagated.
+set -euo pipefail
+shopt -s nullglob dotglob
+
+CONFIG="${PROTON_BACKUP_CONFIG:-$HOME/.config/proton-backup/folders.conf}"
+PROTON_DRIVE="${PROTON_DRIVE:-$HOME/.local/bin/proton-drive}"
+LOCK="${XDG_RUNTIME_DIR:-/tmp}/proton-backup.lock"
+
+[[ -r "$CONFIG" ]] || { echo "config not found: $CONFIG" >&2; exit 1; }
+[[ -x "$PROTON_DRIVE" ]] || { echo "proton-drive not found: $PROTON_DRIVE" >&2; exit 1; }
+
+exec 9>"$LOCK"
+flock -n 9 || { echo "another proton-backup run is active, exiting"; exit 0; }
+
+# ensure_remote_folder /my-files/a/b creates a and b if they are missing.
+ensure_remote_folder() {
+  local parent part
+  local -a parts
+  IFS=/ read -ra parts <<< "${1#/}"
+  parent="/${parts[0]}"
+  for part in "${parts[@]:1}"; do
+    if ! "$PROTON_DRIVE" filesystem info "$parent/$part" >/dev/null 2>&1; then
+      echo "creating remote folder $parent/$part"
+      "$PROTON_DRIVE" filesystem create-folder "$parent" "$part" >/dev/null || return 1
+    fi
+    parent="$parent/$part"
+  done
+}
+
+# Identical files are skipped by the CLI; changed files become a new revision,
+# so older versions stay in Drive's version history.
+# Thumbnails are skipped because HEIC/AVIF/TIFF failures abort the whole batch.
+upload() {
+  "$PROTON_DRIVE" filesystem upload \
+    --file-conflict-strategy create-new-revision \
+    --folder-conflict-strategy merge \
+    --skip-thumbnails \
+    "$@" </dev/null
+}
+
+is_excluded() {
+  local ex
+  for ex in "${excludes[@]}"; do [[ "$ex" == "$1" ]] && return 0; done
+  return 1
+}
+
+has_exclude_below() {
+  local ex
+  for ex in "${excludes[@]}"; do [[ "$ex" == "$1"/* ]] && return 0; done
+  return 1
+}
+
+# upload_tree SRC DEST uploads the folder SRC into the remote folder DEST without
+# the excluded paths. The CLI has no exclude option, so only the folders on the
+# way to an excluded path are walked; everything else goes up in one call per folder.
+# Called inside an "if", where set -e does not apply, so every failure is tracked in rc.
+upload_tree() {
+  local src="$1" dest="$2" target child rc=0
+  local -a batch=()
+  if ! has_exclude_below "$src"; then
+    upload "$src" "$dest"
+    return
+  fi
+  target="$dest/$(basename "$src")"
+  ensure_remote_folder "$target" || return 1
+  for child in "$src"/*; do
+    if is_excluded "$child"; then
+      echo "excluded: $child"
+    elif [[ -d "$child" ]] && has_exclude_below "$child"; then
+      upload_tree "$child" "$target" || rc=1
+    elif [[ "$(basename "$child")" == *[][{}*?]* ]]; then
+      # The CLI expands glob characters in its arguments.
+      echo "cannot upload $child: name contains glob characters" >&2
+      rc=1
+    else
+      batch+=("$child")
+    fi
+  done
+  if [[ ${#batch[@]} -gt 0 ]]; then
+    upload "${batch[@]}" "$target" || rc=1
+  fi
+  return "$rc"
+}
+
+# Config lines: "<local folder> -> <remote parent folder>" or "exclude <absolute path>".
+failed=0
+folders=()
+excludes=()
+while IFS= read -r line; do
+  [[ -z "${line//[[:space:]]/}" || "$line" == \#* ]] && continue
+  if [[ "$line" == "exclude "* ]]; then
+    ex="${line#exclude }"
+    excludes+=("${ex%/}")
+  elif [[ "$line" == *" -> "* ]]; then
+    folders+=("$line")
+  else
+    echo "invalid config line: $line" >&2
+    failed=1
+  fi
+done < "$CONFIG"
+
+for line in "${folders[@]}"; do
+  # Paths may contain spaces, so the separator is an explicit " -> ".
+  src="${line%% -> *}"
+  dest="${line#* -> }"
+  if [[ ! -d "$src" ]]; then
+    echo "skipping $src: not a directory" >&2
+    failed=1
+    continue
+  fi
+  echo "backup: $src -> $dest/$(basename "$src")"
+  if ensure_remote_folder "$dest" && upload_tree "$src" "$dest"; then
+    echo "done: $src"
+  else
+    echo "failed: $src" >&2
+    failed=1
+  fi
+done
+
+exit "$failed"

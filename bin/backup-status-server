@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Local web page showing the state of proton-backup.
+
+The only actions are starting the backup service and starting a Proton Drive
+sign-in. Listens on 127.0.0.1 only.
+"""
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+HOME = Path.home()
+PORT = int(os.environ.get("BACKUP_STATUS_PORT", "8765"))
+STATIC_DIR = Path(os.environ.get("BACKUP_STATUS_STATIC", HOME / ".local/share/backup-status"))
+PROTON_DRIVE = os.environ.get("PROTON_DRIVE", str(HOME / ".local/bin/proton-drive"))
+CONFIG = Path(os.environ.get("PROTON_BACKUP_CONFIG", HOME / ".config/proton-backup/folders.conf"))
+STATIC_FILES = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css"}
+CONTENT_TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
+# Measuring sizes walks all local files and queries Proton Drive, so results are cached.
+CACHE_SECONDS = 300
+
+# "proton-drive auth login" runs as a transient user unit, so it outlives a page reload and
+# has the session bus for the GNOME keyring, where the CLI stores the session.
+LOGIN_UNIT = "proton-drive-login"
+# The CLI waits for the browser sign-in; give up after 15 minutes instead of hanging forever.
+LOGIN_TIMEOUT = "15min"
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+URL = re.compile(r"https://\S+")
+
+
+def backups():
+    return [{
+        "id": "proton",
+        "kind": "proton",
+        "name": "Proton Drive",
+        "unit": "proton-backup",
+        "config": CONFIG,
+    }]
+
+
+def run(*args, timeout=60):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def read_config(path):
+    """Same format as the backup scripts: "<src> -> <dest>" and "exclude <path>"."""
+    folders, excludes = [], []
+    for line in Path(path).read_text().splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        if line.startswith("exclude "):
+            excludes.append(line[len("exclude "):].rstrip("/"))
+        elif " -> " in line:
+            src, dest = line.split(" -> ", 1)
+            folders.append({"src": src, "dest": dest})
+    return folders, excludes
+
+
+def tree_size(path):
+    """Bytes of all files and number of entries below path (like numberOfDescendants)."""
+    path = Path(path)
+    if path.is_file():
+        return path.stat().st_size, 1
+    total, items = 0, 0
+    for root, dirs, files in os.walk(path):
+        items += len(dirs) + len(files)
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total, items
+
+
+def proton_json(*args):
+    result = run(PROTON_DRIVE, *args, "-j", timeout=120)
+    if result.returncode != 0:
+        lines = (result.stdout + result.stderr).strip().splitlines()
+        raise RuntimeError(lines[-1] if lines else "proton-drive failed")
+    return json.loads(result.stdout)
+
+
+def remote_size(path):
+    """Returns (bytes, items) at the backup target, or None if it does not exist there."""
+    try:
+        info = proton_json("filesystem", "info", path)
+    except RuntimeError as exc:
+        # Only a missing node means "not backed up yet"; anything else (e.g. an
+        # expired login) must show as an error, not as 0 files at the target.
+        if str(exc).startswith("Node not found"):
+            return None
+        raise
+    if info.get("type") == "file":
+        return info.get("totalStorageSize") or 0, 1
+    size = proton_json("filesystem", "size", path)
+    return size["size"], size["numberOfDescendants"]
+
+
+def measure_folder(folder, excludes):
+    src, dest = folder["src"], folder["dest"]
+    name = os.path.basename(src)
+    target = f"{dest}/{name}"
+    entry = {"src": src, "target": target, "excluded": []}
+    try:
+        local_bytes, local_items = tree_size(src)
+        remote = remote_size(target)
+        remote_bytes, remote_items = remote or (0, 0)
+        # Excluded paths count on neither side, even if they reached the target another way.
+        for ex in excludes:
+            if not ex.startswith(src + "/") or not os.path.exists(ex):
+                continue
+            ex_local = tree_size(ex)
+            ex_remote = remote_size(target + ex[len(src):]) if remote else None
+            local_bytes -= ex_local[0]
+            local_items -= ex_local[1]
+            if ex_remote:
+                remote_bytes -= ex_remote[0]
+                remote_items -= ex_remote[1]
+            entry["excluded"].append({
+                "path": ex,
+                "bytes": ex_local[0],
+                "at_target": ex_remote is not None,
+            })
+        entry.update(local_bytes=local_bytes, local_items=local_items,
+                     remote_bytes=max(remote_bytes, 0), remote_items=max(remote_items, 0),
+                     exists=remote is not None)
+    except Exception as exc:  # shown on the page instead of breaking the whole status
+        entry["error"] = str(exc)
+    return entry
+
+
+def unit_state(unit):
+    props = run("systemctl", "--user", "show", f"{unit}.service", "--timestamp=unix",
+                "-p", "ActiveState,Result,ExecMainStartTimestamp,ExecMainExitTimestamp,ExecMainStatus").stdout
+    state = dict(line.split("=", 1) for line in props.splitlines() if "=" in line)
+
+    def ts(value):
+        return int(value[1:]) if value and value.startswith("@") else None
+
+    return {
+        "active": state.get("ActiveState"),
+        "result": state.get("Result"),
+        "exit_status": state.get("ExecMainStatus"),
+        "started": ts(state.get("ExecMainStartTimestamp")),
+        "finished": ts(state.get("ExecMainExitTimestamp")),
+    }
+
+
+def timer_state(unit):
+    timers = json.loads(run("systemctl", "--user", "list-timers", "--all", "--output=json").stdout or "[]")
+    for timer in timers:
+        if timer.get("unit") == f"{unit}.timer":
+            return {"next": (timer.get("next") or 0) // 1_000_000 or None,
+                    "last": (timer.get("last") or 0) // 1_000_000 or None}
+    return {"next": None, "last": None}
+
+
+def journal(unit, lines=20):
+    out = run("journalctl", "--user", "-u", f"{unit}.service", "-n", "400", "-o", "json", "--no-pager").stdout
+    entries = []
+    for raw in out.splitlines():
+        record = json.loads(raw)
+        message = record.get("MESSAGE", "")
+        if isinstance(message, list):  # journald stores non-UTF-8 messages as byte arrays
+            message = bytes(message).decode("utf-8", "replace")
+        # The CLI lists every skipped file as "  - name"; those lines drown the summary.
+        if not message.strip() or message.startswith("  - "):
+            continue
+        entries.append({"time": int(record["__REALTIME_TIMESTAMP"]) // 1_000_000, "message": message})
+    return entries[-lines:]
+
+
+def other_jobs():
+    """Running one-off units such as a manual upload started as a proton-*.service."""
+    units = json.loads(run("systemctl", "--user", "list-units", "--output=json",
+                           "proton-*.service").stdout or "[]")
+    main = {f"{b['unit']}.service" for b in backups()} | {f"{LOGIN_UNIT}.service"}
+    return [{"unit": u["unit"], "description": u["description"], "state": u["sub"]}
+            for u in units if u["unit"] not in main and u["active"] == "active"]
+
+
+def login_state(since):
+    """State of the last sign-in started from this page, with the URL the CLI printed."""
+    if since is None:
+        return None
+    active = unit_state(LOGIN_UNIT)["active"] in ("active", "activating")
+    out = run("journalctl", "--user", "-u", f"{LOGIN_UNIT}.service", "--since", f"@{since}",
+              "-o", "json", "--no-pager").stdout
+    lines = []
+    for raw in out.splitlines():
+        record = json.loads(raw)
+        message = record.get("MESSAGE", "")
+        if isinstance(message, list):
+            message = bytes(message).decode("utf-8", "replace")
+        # systemd's own "Started/Finished" lines say nothing the page does not already show.
+        if record.get("SYSLOG_IDENTIFIER") == "systemd":
+            continue
+        message = ANSI.sub("", message).strip()
+        if message:
+            lines.append(message)
+    urls = [m.group(0) for line in lines for m in [URL.search(line)] if m]
+    # A transient unit with --collect is gone after it exits, so success is read from the output.
+    succeeded = any("Authentication successful" in line for line in lines)
+    return {"started": since, "running": active, "url": urls[-1] if urls else None,
+            "succeeded": succeeded, "log": lines[-20:]}
+
+
+class Status:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sizes = {}
+        self.sizes_time = 0
+        self.measuring = False
+        self.login_started = None
+
+    def start_measuring(self):
+        with self.lock:
+            if self.measuring:
+                return
+            self.measuring = True
+        threading.Thread(target=self._measure, daemon=True).start()
+
+    def _measure(self):
+        try:
+            sizes = self.measure_sizes()
+        except Exception as exc:
+            sizes = {b["id"]: {"folders": [], "error": str(exc)} for b in backups()}
+        with self.lock:
+            self.sizes, self.sizes_time, self.measuring = sizes, time.time(), False
+
+    def measure_sizes(self):
+        jobs = []
+        found = backups()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for backup in found:
+                try:
+                    folders, excludes = read_config(backup["config"])
+                except OSError as exc:
+                    jobs.append((backup["id"], None, str(exc)))
+                    continue
+                for folder in folders:
+                    jobs.append((backup["id"], pool.submit(measure_folder, folder, excludes), None))
+            sizes = {b["id"]: {"folders": [], "error": None} for b in found}
+            for backup_id, future, error in jobs:
+                if error:
+                    sizes[backup_id]["error"] = error
+                else:
+                    sizes[backup_id]["folders"].append(future.result())
+        return sizes
+
+    def get(self, refresh=False):
+        # Sizes are measured in the background; the page shows the last result meanwhile.
+        if refresh or time.time() - self.sizes_time > CACHE_SECONDS:
+            self.start_measuring()
+        with self.lock:
+            sizes, sizes_time, measuring = self.sizes, self.sizes_time, self.measuring
+        result = []
+        for backup in backups():
+            result.append({
+                "id": backup["id"],
+                "kind": backup["kind"],
+                "name": backup["name"],
+                "unit": backup["unit"],
+                "service": unit_state(backup["unit"]),
+                "timer": timer_state(backup["unit"]),
+                "sizes": sizes.get(backup["id"]),
+                "log": journal(backup["unit"]),
+            })
+        return {"generated": int(time.time()), "sizes_measured": int(sizes_time) or None,
+                "measuring": measuring, "backups": result, "other_jobs": other_jobs(),
+                "login": login_state(self.login_started)}
+
+    def start_login(self):
+        """Returns (http code, body)."""
+        if unit_state(LOGIN_UNIT)["active"] in ("active", "activating"):
+            return 409, {"error": "a sign-in is already running"}
+        started = int(time.time())
+        result = run("systemd-run", "--user", "--collect", f"--unit={LOGIN_UNIT}",
+                     "--description=Proton Drive sign-in", f"--property=RuntimeMaxSec={LOGIN_TIMEOUT}",
+                     "--property=StandardInput=null", "--", PROTON_DRIVE, "auth", "login")
+        if result.returncode != 0:
+            return 500, {"error": result.stderr.strip()}
+        with self.lock:
+            self.login_started = started
+        return 202, {"started": LOGIN_UNIT}
+
+
+STATUS = Status()
+
+
+ORIGINS = (f"localhost:{PORT}", f"127.0.0.1:{PORT}")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        # Reject other Host headers so web pages cannot read this via DNS rebinding.
+        if self.headers.get("Host") not in ORIGINS:
+            self.send_error(403)
+            return
+        url = urlparse(self.path)
+        if url.path == "/api/status":
+            refresh = parse_qs(url.query).get("refresh") == ["1"]
+            self.send(200, "application/json", json.dumps(STATUS.get(refresh)).encode())
+        elif url.path in STATIC_FILES:
+            path = STATIC_DIR / STATIC_FILES[url.path]
+            self.send(200, CONTENT_TYPES[path.suffix], path.read_bytes())
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        # Other web pages must not be able to start backups: besides the Host check,
+        # require our own Origin and a custom header, which a cross-site request can
+        # only send after a CORS preflight that this server never answers.
+        origin = self.headers.get("Origin", "")
+        if (self.headers.get("Host") not in ORIGINS
+                or origin not in (f"http://{o}" for o in ORIGINS)
+                or self.headers.get("X-Backup-Status") != "1"):
+            self.send_error(403)
+            return
+        if urlparse(self.path).path == "/api/login":
+            code, body = STATUS.start_login()
+            self.send(code, "application/json", json.dumps(body).encode())
+            return
+        units = {f"/api/start/{b['id']}": b["unit"] for b in backups()}
+        unit = units.get(urlparse(self.path).path)
+        if unit is None:
+            self.send_error(404)
+            return
+        # A running oneshot service is "activating", for which is-active exits non-zero.
+        if unit_state(unit)["active"] in ("active", "activating", "reloading"):
+            self.send(409, "application/json", json.dumps({"error": f"{unit} is already running"}).encode())
+            return
+        # --no-block: a backup runs for minutes to hours; the page follows it by polling.
+        result = run("systemctl", "--user", "start", "--no-block", f"{unit}.service")
+        if result.returncode != 0:
+            self.send(500, "application/json", json.dumps({"error": result.stderr.strip()}).encode())
+            return
+        self.send(202, "application/json", json.dumps({"started": unit}).encode())
+
+    def send(self, code, content_type, body):
+        self.send_response(code)
+        self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'self'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        pass  # one request per minute per open tab would only fill the journal
+
+
+if __name__ == "__main__":
+    print(f"backup status on http://localhost:{PORT}", flush=True)
+    STATUS.start_measuring()
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

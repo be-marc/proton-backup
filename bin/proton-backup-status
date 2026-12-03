@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Show how much of each folder in the proton-backup config has arrived in Proton Drive.
+set -euo pipefail
+
+CONFIG="${PROTON_BACKUP_CONFIG:-$HOME/.config/proton-backup/folders.conf}"
+PROTON_DRIVE="${PROTON_DRIVE:-$HOME/.local/bin/proton-drive}"
+
+[[ -r "$CONFIG" ]] || { echo "config not found: $CONFIG" >&2; exit 1; }
+
+human() { numfmt --to=iec-i --suffix=B --format='%.1f' "$1"; }
+
+percent() {
+  local done="$1" total="$2"
+  if [[ "$total" -eq 0 ]]; then echo "-"; else awk -v d="$done" -v t="$total" 'BEGIN { printf "%.1f%%", 100 * d / t }'; fi
+}
+
+state=$(systemctl --user is-active proton-backup.service || true)
+# A oneshot service stays "activating" for as long as the upload runs.
+[[ "$state" == activating ]] && state="running"
+echo "service: $state"
+systemctl --user list-timers proton-backup.timer --no-pager --no-legend | awk '{ print "next run: " $1, $2, $3, $4 }'
+echo
+
+while IFS= read -r line; do
+  [[ -z "${line//[[:space:]]/}" || "$line" == \#* ]] && continue
+  [[ "$line" == *" -> "* ]] || continue
+  src="${line%% -> *}"
+  remote="${line#* -> }/$(basename "$src")"
+
+  local_bytes=$(find "$src" -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')
+  local_items=$(find "$src" -mindepth 1 | wc -l)
+
+  # Remote size counts trashed descendants too, so it can exceed 100% after edits.
+  if json=$("$PROTON_DRIVE" filesystem size -j "$remote" 2>/dev/null); then
+    remote_bytes=$(jq -r '.size' <<< "$json")
+    remote_items=$(jq -r '.numberOfDescendants' <<< "$json")
+  else
+    remote_bytes=0
+    remote_items=0
+  fi
+
+  echo "$src -> $remote"
+  printf '  size:  %s / %s (%s)\n' "$(human "$remote_bytes")" "$(human "$local_bytes")" "$(percent "$remote_bytes" "$local_bytes")"
+  printf '  items: %s / %s (%s)\n' "$remote_items" "$local_items" "$(percent "$remote_items" "$local_items")"
+done < "$CONFIG"
